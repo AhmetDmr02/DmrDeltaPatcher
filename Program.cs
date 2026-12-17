@@ -1,19 +1,28 @@
 ﻿using DeltaQ.BsDiff;
 using DeltaQ.SuffixSorting;
 using DeltaQ.SuffixSorting.LibDivSufSort;
+using Microsoft.Win32.SafeHandles;
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 
 public static class Program
 {
-    private const long LargeFileThreshold = 50 * 1024 * 1024; // 50MB
+    private const long LargeFileThreshold = 50 * 1024 * 1024;
+    private const long MaxGapDiffSize = 32 * 1024 * 1024;
+    private const double DeltaSavingsThreshold = 0.85;
+
+    private static readonly HashSet<string> PrecompressedExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".delta", ".zip", ".gz", ".zst", ".7z", ".bz2", ".xz",
+        ".ogg", ".mp3", ".mp4", ".webm", ".png", ".jpg", ".jpeg", ".webp"
+    };
 
     public static void Main(string[] args)
     {
@@ -111,22 +120,38 @@ public static class Program
 
             if (oldRelativePaths.Contains(newRelPath))
             {
-                if (GetFileSHA256(oldFilePath) != GetFileSHA256(newFilePath))
+                string oldSha = GetFileSHA256(oldFilePath);
+                string newSha = GetFileSHA256(newFilePath);
+
+                if (oldSha != newSha)
                 {
                     long oldSize = new FileInfo(oldFilePath).Length;
                     long newSize = new FileInfo(newFilePath).Length;
 
                     if (oldSize > LargeFileThreshold || newSize > LargeFileThreshold)
                     {
-                        Console.WriteLine($"[LARGE FILE] Applying CDC mapping to {newRelPath}...");
-                        ProcessLargeFileDelta(oldFilePath, newFilePath, patchDestPath, patchBuildDir, tempDir);
+                        Console.WriteLine($"[LARGE FILE] Applying FastCDC + Anchor-Gap to {newRelPath}...");
+                        ProcessLargeFileDelta(oldFilePath, newFilePath, newSha, patchDestPath, patchBuildDir);
                     }
                     else
                     {
                         Console.WriteLine($"[MODIFIED] Diffing {newRelPath}...");
-                        using (var outStream = File.Create(patchDestPath + ".delta"))
+                        byte[] oldBytes = File.ReadAllBytes(oldFilePath);
+                        byte[] newBytes = File.ReadAllBytes(newFilePath);
+
+                        using var deltaMs = new MemoryStream();
+                        DeltaQ.BsDiff.Diff.Create(oldBytes, newBytes, deltaMs, suffixSorter);
+
+                        long rawCompressedSize = MeasureDeflateSize(newBytes);
+                        if (deltaMs.Length < rawCompressedSize * DeltaSavingsThreshold)
                         {
-                            DeltaQ.BsDiff.Diff.Create(File.ReadAllBytes(oldFilePath), File.ReadAllBytes(newFilePath), outStream, suffixSorter);
+                            deltaMs.Position = 0;
+                            using var outStream = File.Create(patchDestPath + ".delta");
+                            deltaMs.CopyTo(outStream);
+                        }
+                        else
+                        {
+                            File.Copy(newFilePath, patchDestPath, true);
                         }
                     }
                 }
@@ -153,7 +178,6 @@ public static class Program
         string tempPatchZip = Path.Combine(tempDir, "temp_patch.zip");
         if (File.Exists(tempPatchZip)) File.Delete(tempPatchZip);
 
-        // Deterministic packaging to prevent OS timestamps from altering the final hash
         using (var zipStream = new FileStream(tempPatchZip, FileMode.Create))
         using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create))
         {
@@ -166,7 +190,11 @@ public static class Program
             foreach (string file in allFiles)
             {
                 string relPath = Path.GetRelativePath(patchBuildDir, file).Replace("\\", "/");
-                var entry = archive.CreateEntry(relPath, CompressionLevel.Optimal);
+                var level = PrecompressedExtensions.Contains(Path.GetExtension(file))
+                    ? CompressionLevel.NoCompression
+                    : CompressionLevel.Optimal;
+
+                var entry = archive.CreateEntry(relPath, level);
                 entry.LastWriteTime = frozenTime;
 
                 using (var entryStream = entry.Open())
@@ -190,93 +218,255 @@ public static class Program
         Console.WriteLine($"\nSmart Patch generated completely: {patchHash}.patch");
     }
 
-    private static void ProcessLargeFileDelta(string oldFilePath, string newFilePath, string patchDestPath, string patchBuildDir, string tempDir)
+    private static void ProcessLargeFileDelta(string oldFilePath, string newFilePath, string newFileSha256, string patchDestPath, string patchBuildDir)
     {
-        string chunksOldDir = Path.Combine(tempDir, "ChunksOld");
-        string chunksNewDir = Path.Combine(tempDir, "ChunksNew");
+        long oldFileLength = new FileInfo(oldFilePath).Length;
+        long newFileLength = new FileInfo(newFilePath).Length;
 
-        var oldChunks = ContentDefinedChunker.ChunkFile(oldFilePath, chunksOldDir);
-        var newChunks = ContentDefinedChunker.ChunkFile(newFilePath, chunksNewDir);
+        var oldChunks = FastCdcChunker.ChunkFile(oldFilePath);
+        var newChunks = FastCdcChunker.ChunkFile(newFilePath);
 
-        var oldChunksByHash = oldChunks.GroupBy(c => c.Sha256).ToDictionary(g => g.Key, g => g.First());
-
-        var results = new ConcurrentBag<(int Index, LargeFileRecipeStep Step)>();
-
-        int totalChunks = newChunks.Count;
-        int completedChunks = 0;
-
-        // Path of this file relative to the patch container root (e.g. "Data/textures/big.bin"),
-        // used so the recipe can locate chunk files regardless of subdirectory.
-        string relPathInPatch = Path.GetRelativePath(patchBuildDir, patchDestPath).Replace("\\", "/");
-
-        Console.WriteLine($"Starting parallel delta generation for {Path.GetFileName(newFilePath)}...");
-
-        Parallel.ForEach(newChunks, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount }, (newChunk) =>
+        var oldChunksByHash = new Dictionary<string, List<ChunkInfo>>(oldChunks.Count, StringComparer.Ordinal);
+        foreach (var chunk in oldChunks)
         {
-            var localSorter = new LibDivSufSort();
-            int index = newChunk.Index;
-
-            if (oldChunksByHash.TryGetValue(newChunk.Sha256, out var matchedOldChunk))
+            if (!oldChunksByHash.TryGetValue(chunk.Sha256, out var list))
             {
-                results.Add((index, new LargeFileRecipeStep
-                {
-                    Action = "Keep",
-                    SourceOffset = matchedOldChunk.Offset,
-                    SourceLength = matchedOldChunk.Length
-                }));
+                list = new List<ChunkInfo>(1);
+                oldChunksByHash[chunk.Sha256] = list;
             }
-            else if (index < oldChunks.Count)
+            list.Add(chunk);
+        }
+
+        var matchedOld = new ChunkInfo?[newChunks.Count];
+        long lastMatchedOldEnd = 0;
+
+        for (int i = 0; i < newChunks.Count; i++)
+        {
+            if (oldChunksByHash.TryGetValue(newChunks[i].Sha256, out var candidates))
             {
-                var oldChunkToDiff = oldChunks[index];
-                byte[] oldBytes = File.ReadAllBytes(Path.Combine(chunksOldDir, $"{oldChunkToDiff.Sha256}.chunk"));
-                byte[] newBytes = File.ReadAllBytes(Path.Combine(chunksNewDir, $"{newChunk.Sha256}.chunk"));
+                ChunkInfo best = SelectBestCandidate(candidates, lastMatchedOldEnd);
+                matchedOld[i] = best;
+                lastMatchedOldEnd = best.Offset + best.Length;
+            }
+        }
 
-                // Store the path RELATIVE TO THE PATCH ROOT, not just the bare filename,
-                // so the applier can find it even when the file lives in a subdirectory.
-                string deltaFileName = relPathInPatch + $".chunk_{index}.delta";
-                string deltaPath = patchDestPath + $".chunk_{index}.delta";
+        var orderedItems = new List<PlanItem>();
+        var gaps = new List<GapTask>();
+        int nextGapId = 0;
 
-                using (var outStream = File.Create(deltaPath))
+        for (int i = 0; i < newChunks.Count; i++)
+        {
+            if (matchedOld[i] != null)
+            {
+                var oldChunk = matchedOld[i]!;
+                orderedItems.Add(new PlanItem
                 {
-                    DeltaQ.BsDiff.Diff.Create(oldBytes, newBytes, outStream, localSorter);
-                }
-
-                results.Add((index, new LargeFileRecipeStep
-                {
-                    Action = "Patch",
-                    SourceOffset = oldChunkToDiff.Offset,
-                    SourceLength = oldChunkToDiff.Length,
-                    DeltaFileName = deltaFileName
-                }));
+                    Step = new LargeFileRecipeStep
+                    {
+                        Action = "Keep",
+                        SourceOffset = oldChunk.Offset,
+                        SourceLength = oldChunk.Length
+                    }
+                });
             }
             else
             {
-                string rawName = relPathInPatch + $".chunk_{index}.raw";
-                File.Copy(Path.Combine(chunksNewDir, $"{newChunk.Sha256}.chunk"), patchDestPath + $".chunk_{index}.raw", true);
+                int runStart = i;
+                while (i + 1 < newChunks.Count && matchedOld[i + 1] == null) i++;
+                int runEnd = i;
 
-                results.Add((index, new LargeFileRecipeStep { Action = "New", DeltaFileName = rawName }));
+                long newGapStart = newChunks[runStart].Offset;
+                long newGapLength = (newChunks[runEnd].Offset + newChunks[runEnd].Length) - newGapStart;
+
+                ChunkInfo? prevAnchor = runStart > 0 ? matchedOld[runStart - 1] : null;
+                ChunkInfo? nextAnchor = runEnd + 1 < newChunks.Count ? matchedOld[runEnd + 1] : null;
+
+                long oldGapStart = prevAnchor != null ? prevAnchor.Offset + prevAnchor.Length : 0;
+                long oldGapEnd = nextAnchor != null ? nextAnchor.Offset : oldFileLength;
+                long oldGapLength = oldGapEnd > oldGapStart ? oldGapEnd - oldGapStart : 0;
+
+                var gap = new GapTask
+                {
+                    Id = nextGapId++,
+                    NewOffset = newGapStart,
+                    NewLength = newGapLength,
+                    OldOffset = oldGapStart,
+                    OldLength = oldGapLength
+                };
+
+                gaps.Add(gap);
+                orderedItems.Add(new PlanItem { Gap = gap });
             }
+        }
 
-            int currentCount = Interlocked.Increment(ref completedChunks);
-            lock (Console.Out)
+        string relPathInPatch = Path.GetRelativePath(patchBuildDir, patchDestPath).Replace("\\", "/");
+        int totalGaps = gaps.Count;
+        int completedGaps = 0;
+
+        if (totalGaps > 0)
+        {
+            Console.WriteLine($"Processing {totalGaps} unmatched gap(s) for {Path.GetFileName(newFilePath)}...");
+
+            using var oldHandle = File.OpenHandle(oldFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var newHandle = File.OpenHandle(newFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+            Parallel.ForEach(gaps, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount }, gap =>
             {
-                double percent = (double)currentCount / totalChunks * 100;
-                Console.Write($"\r[PROGRESS] {Path.GetFileName(newFilePath)}: {percent:F1}% ({currentCount}/{totalChunks})");
-            }
-        });
+                bool canDiff = gap.OldLength > 0 && gap.OldLength <= MaxGapDiffSize && gap.NewLength <= MaxGapDiffSize;
+                bool wroteDelta = false;
 
-        Console.WriteLine("\nDelta generation complete. Saving recipe...");
+                if (canDiff)
+                {
+                    byte[] oldBytes = ReadExact(oldHandle, gap.OldOffset, (int)gap.OldLength);
+                    byte[] newBytes = ReadExact(newHandle, gap.NewOffset, (int)gap.NewLength);
+
+                    var localSorter = new LibDivSufSort();
+                    using var deltaMs = new MemoryStream();
+                    DeltaQ.BsDiff.Diff.Create(oldBytes, newBytes, deltaMs, localSorter);
+
+                    long compressedRawSize = MeasureDeflateSize(newBytes);
+                    if (deltaMs.Length < compressedRawSize * DeltaSavingsThreshold)
+                    {
+                        string deltaRelName = relPathInPatch + $".gap_{gap.Id}.delta";
+                        string deltaPath = patchDestPath + $".gap_{gap.Id}.delta";
+
+                        deltaMs.Position = 0;
+                        using var outStream = File.Create(deltaPath);
+                        deltaMs.CopyTo(outStream);
+
+                        gap.ResultStep = new LargeFileRecipeStep
+                        {
+                            Action = "Patch",
+                            SourceOffset = gap.OldOffset,
+                            SourceLength = gap.OldLength,
+                            DeltaFileName = deltaRelName
+                        };
+                        wroteDelta = true;
+                    }
+                    else
+                    {
+                        string rawRelName = relPathInPatch + $".gap_{gap.Id}.raw";
+                        File.WriteAllBytes(patchDestPath + $".gap_{gap.Id}.raw", newBytes);
+                        gap.ResultStep = new LargeFileRecipeStep
+                        {
+                            Action = "New",
+                            DeltaFileName = rawRelName
+                        };
+                        wroteDelta = true;
+                    }
+                }
+
+                if (!wroteDelta)
+                {
+                    string rawRelName = relPathInPatch + $".gap_{gap.Id}.raw";
+                    string rawPath = patchDestPath + $".gap_{gap.Id}.raw";
+                    CopyRangeToFile(newHandle, gap.NewOffset, gap.NewLength, rawPath);
+
+                    gap.ResultStep = new LargeFileRecipeStep
+                    {
+                        Action = "New",
+                        DeltaFileName = rawRelName
+                    };
+                }
+
+                int current = Interlocked.Increment(ref completedGaps);
+                lock (Console.Out)
+                {
+                    double percent = (double)current / totalGaps * 100;
+                    Console.Write($"\r[PROGRESS] {Path.GetFileName(newFilePath)}: {percent:F1}% ({current}/{totalGaps} gaps)");
+                }
+            });
+
+            Console.WriteLine();
+        }
+
+        var mergedSteps = new List<LargeFileRecipeStep>();
+        foreach (var item in orderedItems)
+        {
+            LargeFileRecipeStep step = item.Step ?? item.Gap!.ResultStep!;
+            if (mergedSteps.Count > 0 &&
+                step.Action == "Keep" &&
+                mergedSteps[^1].Action == "Keep" &&
+                mergedSteps[^1].SourceOffset + mergedSteps[^1].SourceLength == step.SourceOffset)
+            {
+                mergedSteps[^1].SourceLength += step.SourceLength;
+            }
+            else
+            {
+                mergedSteps.Add(step);
+            }
+        }
 
         var largeFileRecipe = new LargeFileRecipe
         {
-            Steps = results.OrderBy(r => r.Index).Select(r => r.Step).ToList()
+            ExpectedSha256 = newFileSha256,
+            ExpectedLength = newFileLength,
+            Steps = mergedSteps
         };
 
         string recipeJson = JsonSerializer.Serialize(largeFileRecipe, new JsonSerializerOptions { WriteIndented = true });
         File.WriteAllText(patchDestPath + ".cdcrecipe", recipeJson);
+    }
 
-        if (Directory.Exists(chunksOldDir)) Directory.Delete(chunksOldDir, true);
-        if (Directory.Exists(chunksNewDir)) Directory.Delete(chunksNewDir, true);
+    private static ChunkInfo SelectBestCandidate(List<ChunkInfo> candidates, long lastMatchedOldEnd)
+    {
+        if (candidates.Count == 1) return candidates[0];
+
+        int lo = 0, hi = candidates.Count - 1;
+        while (lo < hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (candidates[mid].Offset < lastMatchedOldEnd)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+
+        if (candidates[lo].Offset >= lastMatchedOldEnd)
+            return candidates[lo];
+
+        return candidates[^1];
+    }
+
+    private static byte[] ReadExact(SafeFileHandle handle, long offset, int length)
+    {
+        byte[] buffer = new byte[length];
+        int totalRead = 0;
+        while (totalRead < length)
+        {
+            int read = RandomAccess.Read(handle, buffer.AsSpan(totalRead), offset + totalRead);
+            if (read == 0) throw new EndOfStreamException();
+            totalRead += read;
+        }
+        return buffer;
+    }
+
+    private static void CopyRangeToFile(SafeFileHandle handle, long offset, long length, string destPath)
+    {
+        byte[] buffer = new byte[1024 * 1024];
+        long remaining = length;
+        long currentOffset = offset;
+
+        using var outStream = File.Create(destPath);
+        while (remaining > 0)
+        {
+            int toRead = (int)Math.Min(buffer.Length, remaining);
+            int read = RandomAccess.Read(handle, buffer.AsSpan(0, toRead), currentOffset);
+            if (read == 0) throw new EndOfStreamException();
+            outStream.Write(buffer, 0, read);
+            currentOffset += read;
+            remaining -= read;
+        }
+    }
+
+    private static long MeasureDeflateSize(byte[] data)
+    {
+        using var countingStream = new CountingStream();
+        using (var deflate = new DeflateStream(countingStream, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            deflate.Write(data, 0, data.Length);
+        }
+        return countingStream.Length;
     }
 
     public static void CreateHashNamedBaseline(string baselinePath)
@@ -289,14 +479,42 @@ public static class Program
 
     private static string GetFileSHA256(string filePath)
     {
-        using (var sha256 = SHA256.Create())
-        using (var fs = File.OpenRead(filePath))
-        {
-            byte[] hash = sha256.ComputeHash(fs);
-            var sb = new StringBuilder(64);
-            foreach (byte b in hash) sb.Append(b.ToString("x2"));
-            return sb.ToString();
-        }
+        using var sha256 = SHA256.Create();
+        using var fs = File.OpenRead(filePath);
+        byte[] hash = sha256.ComputeHash(fs);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private sealed class PlanItem
+    {
+        public LargeFileRecipeStep? Step;
+        public GapTask? Gap;
+    }
+
+    private sealed class GapTask
+    {
+        public int Id;
+        public long NewOffset;
+        public long NewLength;
+        public long OldOffset;
+        public long OldLength;
+        public LargeFileRecipeStep? ResultStep;
+    }
+
+    private sealed class CountingStream : Stream
+    {
+        private long _length;
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _length;
+        public override long Position { get => _length; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => _length += count;
+        public override void Write(ReadOnlySpan<byte> buffer) => _length += buffer.Length;
     }
 }
 
@@ -310,6 +528,8 @@ public class ChunkInfo
 
 public class LargeFileRecipe
 {
+    public string ExpectedSha256 { get; set; } = string.Empty;
+    public long ExpectedLength { get; set; } = -1;
     public List<LargeFileRecipeStep> Steps { get; set; } = new();
 }
 
@@ -321,110 +541,118 @@ public class LargeFileRecipeStep
     public string DeltaFileName { get; set; } = string.Empty;
 }
 
-public static class ContentDefinedChunker
+public static class FastCdcChunker
 {
-    private const int MinChunkSize = 5 * 1024 * 1024;
-    private const int MaxChunkSize = 10 * 1024 * 1024;
-    private const int WindowSize = 48;
-    private static readonly uint[] BuzTable = InitializeBuzTable();
+    private const int MinChunkSize = 16 * 1024;
+    private const int AvgChunkSize = 64 * 1024;
+    private const int MaxChunkSize = 256 * 1024;
+    private const int WindowSize = 64;
+    private const ulong MaskS = 0x000F590703530000UL;
+    private const ulong MaskL = 0x0003590703530000UL;
+    private static readonly ulong[] GearTable = InitializeGearTable();
 
-    private static uint[] InitializeBuzTable()
+    private static ulong[] InitializeGearTable()
     {
-        var table = new uint[256];
+        var table = new ulong[256];
         var rand = new Random(1337);
-        for (int i = 0; i < 256; i++) table[i] = (uint)rand.Next();
+        Span<byte> buf = stackalloc byte[8];
+        for (int i = 0; i < 256; i++)
+        {
+            rand.NextBytes(buf);
+            table[i] = BitConverter.ToUInt64(buf);
+        }
         return table;
     }
 
-    public static unsafe List<ChunkInfo> ChunkFile(string filePath, string outputDir)
+    public static List<ChunkInfo> ChunkFile(string filePath)
     {
-        Directory.CreateDirectory(outputDir);
-
+        var chunks = new List<ChunkInfo>();
         using var fs = File.OpenRead(filePath);
-        byte[] window = new byte[WindowSize];
-        int windowIndex = 0;
-        uint hash = 0;
 
-        long chunkStartOffset = 0;
+        byte[] buffer = new byte[4 * 1024 * 1024];
+        Span<byte> hashBuf = stackalloc byte[32];
+        int buffered = 0;
+        long fileOffset = 0;
         int chunkIndex = 0;
-        uint boundaryMask = 0x013FFFFF;
+        bool eof = false;
 
-        byte[] readBuffer = new byte[8 * 1024 * 1024];
-        int bytesRead;
-
-        byte[] chunkBuffer = new byte[MaxChunkSize];
-        int chunkBufferPos = 0;
-
-        List<Task<ChunkInfo>> processingTasks = new List<Task<ChunkInfo>>();
-
-        fixed (uint* pBuz = BuzTable)
-        fixed (byte* pWindow = window)
-        fixed (byte* pChunk = chunkBuffer)
+        while (true)
         {
-            while ((bytesRead = fs.Read(readBuffer, 0, readBuffer.Length)) > 0)
+            if (!eof && buffered < MaxChunkSize)
             {
-                fixed (byte* pRead = readBuffer)
+                int read = fs.Read(buffer, buffered, buffer.Length - buffered);
+                if (read == 0)
+                    eof = true;
+                else
+                    buffered += read;
+            }
+
+            if (buffered == 0) break;
+
+            int pos = 0;
+            while (buffered - pos >= MaxChunkSize || (eof && pos < buffered))
+            {
+                int available = buffered - pos;
+                int sliceLen = Math.Min(available, MaxChunkSize);
+                int chunkLen = FindCutPoint(buffer.AsSpan(pos, sliceLen));
+
+                SHA256.HashData(buffer.AsSpan(pos, chunkLen), hashBuf);
+                string hash = Convert.ToHexString(hashBuf).ToLowerInvariant();
+
+                chunks.Add(new ChunkInfo
                 {
-                    byte* pReadPtr = pRead;
-                    byte* pReadEnd = pRead + bytesRead;
+                    Index = chunkIndex++,
+                    Offset = fileOffset,
+                    Length = chunkLen,
+                    Sha256 = hash
+                });
 
-                    while (pReadPtr < pReadEnd)
-                    {
-                        byte b = *pReadPtr;
-                        pReadPtr++;
+                fileOffset += chunkLen;
+                pos += chunkLen;
+            }
 
-                        pChunk[chunkBufferPos] = b;
-                        chunkBufferPos++;
-
-                        byte oldByte = pWindow[windowIndex];
-                        pWindow[windowIndex] = b;
-                        windowIndex = (windowIndex + 1) % WindowSize;
-
-                        hash = ((hash << 1) | (hash >> 31)) ^ pBuz[b] ^ pBuz[oldByte];
-
-                        if (chunkBufferPos >= MaxChunkSize || (chunkBufferPos >= MinChunkSize && (hash & boundaryMask) == 0))
-                        {
-                            byte[] chunkCopy = new byte[chunkBufferPos];
-                            Buffer.BlockCopy(chunkBuffer, 0, chunkCopy, 0, chunkBufferPos);
-
-                            int capturedIndex = chunkIndex;
-                            long capturedOffset = chunkStartOffset;
-
-                            processingTasks.Add(Task.Run(() => ProcessChunkOffThread(chunkCopy, outputDir, capturedIndex, capturedOffset)));
-
-                            chunkStartOffset += chunkBufferPos;
-                            chunkIndex++;
-                            chunkBufferPos = 0;
-                        }
-                    }
-                }
+            if (pos > 0)
+            {
+                int leftover = buffered - pos;
+                if (leftover > 0)
+                    Buffer.BlockCopy(buffer, pos, buffer, 0, leftover);
+                buffered = leftover;
             }
         }
 
-        if (chunkBufferPos > 0)
+        return chunks;
+    }
+
+    private static unsafe int FindCutPoint(ReadOnlySpan<byte> data)
+    {
+        int n = data.Length;
+        if (n <= MinChunkSize) return n;
+
+        int normalSize = Math.Min(AvgChunkSize, n);
+        ulong fp = 0;
+
+        fixed (ulong* pGear = GearTable)
+        fixed (byte* pData = data)
         {
-            byte[] chunkCopy = new byte[chunkBufferPos];
-            Buffer.BlockCopy(chunkBuffer, 0, chunkCopy, 0, chunkBufferPos);
-            processingTasks.Add(Task.Run(() => ProcessChunkOffThread(chunkCopy, outputDir, chunkIndex, chunkStartOffset)));
+            int i = MinChunkSize - WindowSize;
+            for (; i < MinChunkSize; i++)
+            {
+                fp = (fp << 1) + pGear[pData[i]];
+            }
+
+            for (; i < normalSize; i++)
+            {
+                fp = (fp << 1) + pGear[pData[i]];
+                if ((fp & MaskS) == 0) return i + 1;
+            }
+
+            for (; i < n; i++)
+            {
+                fp = (fp << 1) + pGear[pData[i]];
+                if ((fp & MaskL) == 0) return i + 1;
+            }
         }
 
-        Task.WaitAll(processingTasks.ToArray());
-        return processingTasks.Select(t => t.Result).OrderBy(c => c.Index).ToList();
-    }
-
-    private static ChunkInfo ProcessChunkOffThread(byte[] chunkData, string outputDir, int index, long offset)
-    {
-        string hash = GetByteArraySHA256(chunkData);
-        File.WriteAllBytes(Path.Combine(outputDir, $"{hash}.chunk"), chunkData);
-        return new ChunkInfo { Index = index, Offset = offset, Length = chunkData.Length, Sha256 = hash };
-    }
-
-    private static string GetByteArraySHA256(byte[] data)
-    {
-        using var sha = SHA256.Create();
-        byte[] hashBytes = sha.ComputeHash(data);
-        var sb = new StringBuilder(64);
-        foreach (byte b in hashBytes) sb.Append(b.ToString("x2"));
-        return sb.ToString();
+        return n;
     }
 }
